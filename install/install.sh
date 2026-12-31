@@ -235,62 +235,107 @@ ask() { # $1 prompt, $2 default, $3 "secret"
 
 # The licence, asked for at the terminal (#946, Cloud Shell's button): the path
 # of its file, or the file itself pasted, notes and all and however a mail
-# client wrapped it, or its one line. It holds a key, so the terminal echoes
-# nothing from the question to the end of the paste, not even between its
-# lines. A paste comes as one burst, and every line of it is gathered here, so
-# none is left behind to answer a later question: a blank line first is the
-# paste's, not Enter alone; a last line copied without its newline is waited
-# for (the owner presses Enter); and notes with no licence beneath them are
-# waited on no longer than JEEVES_PASTE_WAIT_SECONDS, then said to be no
-# licence. LIC_ANSWER is then the file to read (a pasted one written in this
-# run's own folder, LIC_PASTED=1), or empty for Enter alone.
-licence_line() { local t=${1#"${1%%[![:space:]]*}"}; [ -n "$t" ] && [ "${t:0:1}" != "#" ]; }
-TTY_SAVED=""
-tty_back() { [ -z "$TTY_SAVED" ] || stty "$TTY_SAVED" < /dev/tty 2>/dev/null || true; TTY_SAVED=""; }
+# client wrapped it, or its one line. It holds a key, so nothing of it is ever
+# shown or left behind. The paste is read a character at a time with the
+# terminal's echo off (Python's termios, as the shell's read cannot see a line
+# that has no newline yet): a last line copied without its newline is read
+# all the same, a blank line first is the paste's and not Enter alone, and
+# before the terminal is given back, on every way out, whatever is still queued
+# is thrown away, so none of it answers a later question or reaches the
+# owner's shell prompt. Once licence text has come, a second's quiet after a
+# newline ends the paste; without the newline it waits for Enter, and notes
+# with no licence beneath them are waited on, for no longer than
+# JEEVES_PASTE_WAIT_SECONDS either way. LIC_ANSWER is then the file to read (a
+# pasted one written in this run's own folder, LIC_PASTED=1), or empty for
+# Enter alone.
+PASTE_READER=$(cat <<'PY'
+import os, select, sys, termios
+
+out, wait = sys.argv[1], int(sys.argv[2])
+PROMPT = ("Your licence: paste the whole of its file here and press Enter, or give the file's path "
+          "(not shown; Enter alone to use a GitHub pull token instead): ")
+
+def lines(text):
+    return text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+def has_licence(text):
+    return any(l.strip() and not l.strip().startswith("#") for l in lines(text))
+
+def quiet(text):
+    """How long a silence ends the paste, given what has come so far."""
+    if not text.strip():
+        return 1
+    if has_licence(text):
+        return 1 if text[-1] in "\r\n" else wait
+    return wait
+
+fd = os.open("/dev/tty", os.O_RDWR)
+saved = termios.tcgetattr(fd)
+got = bytearray()
+try:
+    mode = termios.tcgetattr(fd)
+    mode[3] &= ~(termios.ICANON | termios.ECHO)
+    mode[6][termios.VMIN] = 0
+    mode[6][termios.VTIME] = 0
+    termios.tcsetattr(fd, termios.TCSANOW, mode)
+    os.write(fd, PROMPT.encode())
+    select.select([fd], [], [])
+    while True:
+        ready, _, _ = select.select([fd], [], [], quiet(got.decode("utf-8", "replace")))
+        if not ready:
+            break
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        for b in chunk:
+            if b in (8, 127):
+                if got and got[-1] not in (10, 13):
+                    got.pop()
+            elif b != 4:
+                got.append(b)
+finally:
+    termios.tcflush(fd, termios.TCIFLUSH)
+    termios.tcsetattr(fd, termios.TCSANOW, saved)
+    os.write(fd, b"\r\n")
+
+text = got.decode("utf-8", "replace")
+if not text.strip():
+    print("none")
+    sys.exit(0)
+one = text.strip()
+if "\n" not in one and "\r" not in one:
+    path = os.path.expanduser(one)
+    if os.path.isfile(path):
+        print("path\t" + path)
+        sys.exit(0)
+fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, "w") as f:
+    f.write(text)
+print("pasted")
+PY
+)
 ask_licence() { # $1 where a pasted licence is written
-  local line="" text="" path got=0 seen=0 wait
+  local wait answer
   LIC_ANSWER=""
   LIC_PASTED=0
   { : < /dev/tty; } 2>/dev/null || return 0
   wait=${JEEVES_PASTE_WAIT_SECONDS:-30}
   [[ "$wait" =~ ^[1-9][0-9]*$ ]] || wait=30
-  TTY_SAVED=$(stty -g < /dev/tty 2>/dev/null) || TTY_SAVED=""
-  stty -echo < /dev/tty 2>/dev/null || true
-  printf '%s' "Your licence: paste the whole of its file here and press Enter, or give the file's path (not shown; Enter alone to use a GitHub pull token instead): " > /dev/tty
-  IFS= read -r line < /dev/tty || true
-  path=${line#"${line%%[![:space:]]*}"}
-  path=${path%"${path##*[![:space:]]}"}
-  path=${path/#\~/$HOME}
-  if [ -n "$path" ] && [ -f "$path" ]; then tty_back; printf '\n' > /dev/tty; LIC_ANSWER=$path; return 0; fi
-  if [ -n "$path" ]; then text=$line$'\n'; got=1; fi
-  ! licence_line "$line" || seen=1
-  # The rest of the burst. Until the licence's own line has come, it is waited
-  # for (notes come first, and its last line may wait on Enter); once it has,
-  # a second's quiet ends the paste. Enter alone is a first line empty and then
-  # a second's quiet.
-  while :; do
-    line=""
-    if [ "$seen" = 1 ] || [ "$got" = 0 ]; then
-      IFS= read -r -t 1 line < /dev/tty || break
-    else
-      IFS= read -r -t "$wait" line < /dev/tty || break
-    fi
-    text+=$line$'\n'
-    [ -z "${line//[[:space:]]/}" ] || got=1
-    ! licence_line "$line" || seen=1
-  done
-  text+=$line
-  tty_back
-  printf '\n' > /dev/tty
-  [ "$got" = 1 ] || [ -n "${line//[[:space:]]/}" ] || return 0
-  ( umask 077 && printf '%s' "$text" > "$1" )
-  LIC_ANSWER=$1
-  LIC_PASTED=1
-  say "Your licence is received; it is looked at before anything is made."
+  answer=$(python3 -I -c "$PASTE_READER" "$1" "$wait") || fail "your licence could not be read from the terminal. Run this again: $AGAIN"
+  case "$answer" in
+    none) ;;
+    path$'\t'*) LIC_ANSWER=${answer#*$'\t'} ;;
+    pasted)
+      LIC_ANSWER=$1
+      LIC_PASTED=1
+      say "Your licence is received; it is looked at before anything is made."
+      ;;
+    *) fail "your licence could not be read from the terminal. Run this again: $AGAIN" ;;
+  esac
 }
 
 TMP=$(mktemp -d)
-trap 'tty_back; rm -rf "$TMP"' EXIT
+trap 'rm -rf "$TMP"' EXIT
 ERR="$TMP/err"
 
 # The boot script and template, from where this folder lies (or its public home).
