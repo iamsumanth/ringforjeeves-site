@@ -235,34 +235,54 @@ ask() { # $1 prompt, $2 default, $3 "secret"
 
 # The licence, asked for at the terminal (#946, Cloud Shell's button): the path
 # of its file, or the file itself pasted, notes and all and however a mail
-# client wrapped it, or its one line. Hidden, for it holds a key. A paste comes
-# as one burst, and every line of it is gathered here, so none is left behind
-# to answer a later question. LIC_ANSWER is then the file to read (a pasted one
-# written in this run's own folder, LIC_PASTED=1), or empty for Enter alone.
+# client wrapped it, or its one line. It holds a key, so the terminal echoes
+# nothing from the question to the end of the paste, not even between its
+# lines. A paste comes as one burst, and every line of it is gathered here, so
+# none is left behind to answer a later question: a blank line first is the
+# paste's, not Enter alone; a last line copied without its newline is waited
+# for (the owner presses Enter); and notes with no licence beneath them are
+# waited on no longer than JEEVES_PASTE_WAIT_SECONDS, then said to be no
+# licence. LIC_ANSWER is then the file to read (a pasted one written in this
+# run's own folder, LIC_PASTED=1), or empty for Enter alone.
 licence_line() { local t=${1#"${1%%[![:space:]]*}"}; [ -n "$t" ] && [ "${t:0:1}" != "#" ]; }
+TTY_SAVED=""
+tty_back() { [ -z "$TTY_SAVED" ] || stty "$TTY_SAVED" < /dev/tty 2>/dev/null || true; TTY_SAVED=""; }
 ask_licence() { # $1 where a pasted licence is written
-  local line="" text path
+  local line="" text="" path got=0 seen=0 wait
   LIC_ANSWER=""
   LIC_PASTED=0
   { : < /dev/tty; } 2>/dev/null || return 0
-  printf '%s' "Your licence: paste the whole of its file here, or give the file's path (not shown; Enter alone to use a GitHub pull token instead): " > /dev/tty
-  IFS= read -rs line < /dev/tty || true
+  wait=${JEEVES_PASTE_WAIT_SECONDS:-30}
+  [[ "$wait" =~ ^[1-9][0-9]*$ ]] || wait=30
+  TTY_SAVED=$(stty -g < /dev/tty 2>/dev/null) || TTY_SAVED=""
+  stty -echo < /dev/tty 2>/dev/null || true
+  printf '%s' "Your licence: paste the whole of its file here and press Enter, or give the file's path (not shown; Enter alone to use a GitHub pull token instead): " > /dev/tty
+  IFS= read -r line < /dev/tty || true
   path=${line#"${line%%[![:space:]]*}"}
   path=${path%"${path##*[![:space:]]}"}
   path=${path/#\~/$HOME}
-  if [ -z "$path" ]; then printf '\n' > /dev/tty; return 0; fi
-  if [ -f "$path" ]; then printf '\n' > /dev/tty; LIC_ANSWER=$path; return 0; fi
-  text=$line$'\n'
-  # Its notes come first: wait for the licence's own line beneath them.
-  while ! licence_line "$line"; do
-    IFS= read -rs line < /dev/tty || break
+  if [ -n "$path" ] && [ -f "$path" ]; then tty_back; printf '\n' > /dev/tty; LIC_ANSWER=$path; return 0; fi
+  if [ -n "$path" ]; then text=$line$'\n'; got=1; fi
+  ! licence_line "$line" || seen=1
+  # The rest of the burst. Until the licence's own line has come, it is waited
+  # for (notes come first, and its last line may wait on Enter); once it has,
+  # a second's quiet ends the paste. Enter alone is a first line empty and then
+  # a second's quiet.
+  while :; do
+    line=""
+    if [ "$seen" = 1 ] || [ "$got" = 0 ]; then
+      IFS= read -r -t 1 line < /dev/tty || break
+    else
+      IFS= read -r -t "$wait" line < /dev/tty || break
+    fi
     text+=$line$'\n'
+    [ -z "${line//[[:space:]]/}" ] || got=1
+    ! licence_line "$line" || seen=1
   done
-  # Then whatever else the paste brought, a line wrapped by a mail client say.
-  line=""
-  while IFS= read -rs -t 1 line < /dev/tty; do text+=$line$'\n'; line=""; done
   text+=$line
+  tty_back
   printf '\n' > /dev/tty
+  [ "$got" = 1 ] || [ -n "${line//[[:space:]]/}" ] || return 0
   ( umask 077 && printf '%s' "$text" > "$1" )
   LIC_ANSWER=$1
   LIC_PASTED=1
@@ -270,7 +290,7 @@ ask_licence() { # $1 where a pasted licence is written
 }
 
 TMP=$(mktemp -d)
-trap 'rm -rf "$TMP"' EXIT
+trap 'tty_back; rm -rf "$TMP"' EXIT
 ERR="$TMP/err"
 
 # The boot script and template, from where this folder lies (or its public home).
