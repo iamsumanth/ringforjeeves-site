@@ -1276,12 +1276,12 @@ const home = process.env.JEEVES_HOME || '/var/lib/jeeves/household';
 let port = 4820;
 try { const m = /^[ \t]*([\"']?)api_port\1[ \t]*:[ \t]*([\"']?)([0-9]+)\2[ \t]*(#.*)?$/m.exec(fs.readFileSync(path.join(home, 'config', 'jeeves.yaml'), 'utf8')); if (m) port = Number(m[3]); } catch {}
 let key = ''; try { key = fs.readFileSync(path.join(home, 'api-token'), 'utf8').trim(); } catch {}
-const [what, version, outcome] = process.argv.slice(1);
+const [what, version, outcome, why] = process.argv.slice(1);
 const doors = { get: ['GET', '/update'], pass: ['POST', '/update/pass'], status: ['GET', '/status'], outcome: ['POST', '/update/outcome'] };
 const door = doors[what];
 if (!key || !door) { console.log('answer=none'); process.exit(0); }
 const plain = (v) => (typeof v === 'string' && /^[A-Za-z0-9._:\/@+-]{1,512}$/.test(v) ? v : '');
-const body = what === 'outcome' ? JSON.stringify({ version, outcome }) : what === 'pass' ? '{}' : undefined;
+const body = what === 'outcome' ? JSON.stringify({ version, outcome, why }) : what === 'pass' ? '{}' : undefined;
 fetch('http://127.0.0.1:' + port + door[1], { method: door[0], headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' }, body, signal: AbortSignal.timeout(Number(process.env.JEEVES_KNOCK_MS) || 30000) })
   .then(async (r) => {
     let j = {}; try { j = await r.json(); } catch {}
@@ -1296,12 +1296,12 @@ fetch('http://127.0.0.1:' + port + door[1], { method: door[0], headers: { author
   }, () => console.log('answer=none'));"
 
 KNOCK_SECONDS=30
-knock() { # what [version outcome]
+knock() { # what [version outcome [why]]
   knock_for "$KNOCK_SECONDS" "$@"
 }
 # A knock that gives up after so many seconds: his answer within them, and
 # two more at most for docker itself to start and stop the knock.
-knock_for() { # seconds what [version outcome]
+knock_for() { # seconds what [version outcome [why]]
   local seconds=$1
   shift
   timeout $((seconds + 2)) docker exec -e "JEEVES_KNOCK_MS=$((seconds * 1000))" jeeves node -e "$KNOCK" "$@" 2>/dev/null || echo "answer=none"
@@ -1461,6 +1461,18 @@ report() { # version outcome
   if [ "$(field answer "$(knock outcome "$1" "$2")")" = 200 ]; then rm -f "$STATE/unreported"; fi
 }
 
+# A release the machine could not begin on (H48): he is told which, and why, so
+# his phones can say it even where no handoff is lent to him. Told again at
+# each look it is so, for he says only what he has heard of lately. Kept
+# for the next look until he has it, unless he is an older Jeeves who does
+# not know the word (400), who is left be.
+report_hold() { # version why
+  case "$(field answer "$(knock outcome "$1" held "$2")")" in
+    200|400) rm -f "$STATE/untold-hold" ;;
+    *) keep untold-hold "$1 $2" || true ;;
+  esac
+}
+
 # The way back could not be put back either: the word is left, the machine
 # stops trying, and only a hand at the machine starts it again.
 stranded() { # message
@@ -1533,6 +1545,7 @@ swap_to() { # version pinned
   # No swap without a way back, kept by name so nothing tidies it away.
   if ! docker tag "$running" "$WAY_BACK" >/dev/null 2>&1; then
     leave_swap_word held keep
+    report_hold "$1" keep
     say "The Jeeves he runs could not be kept to go back to, so he stays on it; the next look tries again in ten minutes."
     keep tried "$(date +%s) begin" || true
     return 0
@@ -1550,6 +1563,8 @@ swap_to() { # version pinned
       stranded "The archive before version $1 could not be taken, and the Jeeves he runs would not start again."
       return 0
     fi
+    # He is only now starting again, and could not hear it: the next look tells him.
+    keep untold-hold "$1 archive" || true
     say "The archive before version $1 could not be taken, so he stays on the Jeeves he runs; the next look tries again in ten minutes."
     return 0
   fi
@@ -2195,6 +2210,11 @@ main() {
     said=$(head -n 1 "$STATE/unreported")
     report "${said%% *}" "${said#* }"
   fi
+  if [ -s "$STATE/untold-hold" ]; then
+    local hold
+    hold=$(head -n 1 "$STATE/untold-hold")
+    report_hold "${hold%% *}" "${hold#* }"
+  fi
   local reply plan tried decision=other ask=none before=0
   reply=$(knock get)
   plan=$(plan_of_answer "$(field answer "$reply")" "$(field decision "$reply")" "$(field version "$reply")" "$(field running "$reply")")
@@ -2210,7 +2230,10 @@ main() {
   case "$plan" in
     update\ *)
       decision=update
-      if [ "$UPDATE_KIND" = compose ] && ! compose_set_takes_releases; then exit 0; fi
+      if [ "$UPDATE_KIND" = compose ] && ! compose_set_takes_releases; then
+        report_hold "${plan#update }" "$(cat "$STATE/held" 2>/dev/null || echo unreadable)"
+        exit 0
+      fi
       tried=$(cat "$STATE/tried" 2>/dev/null || true)
       may_try "$(date +%s)" "${tried%% *}" "${tried#* }" || TAKE_UP=waiting
       ;;

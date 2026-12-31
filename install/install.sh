@@ -399,6 +399,8 @@ licence_road() { # keep|new
     *) cat "$TMP/pass.err" >&2; exit 1 ;;
   esac
   say "Jeeves will be fetched with your licence; no GitHub account is needed."
+  # The terms, as a licence is taken (H02): the host's own words, held to them by licence-terms.test.ts.
+  [ "$1" = keep ] || say "I am licensed to you, not sold. My software and my words, my personality included, may not be copied or passed on."
 }
 
 # The clock of the place his machine is made in, a better guess at his own
@@ -1242,11 +1244,10 @@ except (OSError, ValueError, AttributeError, TypeError):
 
   # His backups are armed from the owner's phone, never from a shell on him: he
   # opens no ssh door. The phrase is shown there once and typed back, never kept
-  # by this script. (Android cannot arm them yet, #1554.)
+  # by this script. iPhone and Android carry the same page.
   backups_word() {
     say ""
-    say "His backups go to gs://$BUCKET once they are armed. Arm them from your iPhone: Jeeves for iPhone › Orders › Safekeeping › Arm backups… (twelve words, shown once, typed back)."
-    say "Arming from Android is not there yet (#1554): in a household with only an Android phone, backups stay unarmed until it is."
+    say "His backups go to gs://$BUCKET once they are armed. Arm them from your phone, iPhone or Android: Jeeves › Orders › Safekeeping › Arm backups… (twelve words, shown once, typed back)."
     say ""
   }
 
